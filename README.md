@@ -88,6 +88,8 @@ GitHub Actions 在推送主分支或提交 PR 时运行测试、构建与打包�
 
 单元测试覆盖版本识别、存储隔离、插件源、DC 解析、依赖与同步回滚。`tests/` 另有打包 UI 和网络测试，建立独立测试目录；网络测试可能下载、启动测试用 Aegisub。
 
+打包后的界面检查用 `npm.cmd run test:smoke` 依次运行（需先 `build:dir`），通过的检查会自动删除自己在 `.test-data` 下建立的目录，失败的保留以便排查；`npm.cmd run clean:test-data` 可清理以往运行遗留的测试目录。
+
 ## 开源与来源
 
 启动器原创代码采用 [MIT](LICENSE)。第三方脚本、模块和运行时保留各自版权与许可，不由本项目重新授权，见 [第三方说明](THIRD_PARTY_NOTICES.md)。
