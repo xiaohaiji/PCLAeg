@@ -6,7 +6,7 @@
 
 ## 下载与使用
 
-**[下载 Windows x64 便携版 0.2.3](https://github.com/xiaohaiji/PCLAeg/releases/download/v0.2.3/Aegisub-Launcher-0.2.3-Windows-x64.zip)** · [全部发布版本](https://github.com/xiaohaiji/PCLAeg/releases)
+**[下载 Windows x64 便携版 0.2.4](https://github.com/xiaohaiji/PCLAeg/releases/download/v0.2.4/Aegisub-Launcher-0.2.4-Windows-x64.zip)** · [全部发布版本](https://github.com/xiaohaiji/PCLAeg/releases)
 
 1. 解压 ZIP 到有写入权限的文件夹，运行 `AegisubLauncher/Aegisub Launcher.exe`，无需安装 Node.js。
 2. 在“下载”中安装 Aegisub，或在“版本管理”中导入完整便携目录 / ZIP。也能扫描本机安装，选择后复制为独立实例。
@@ -42,7 +42,7 @@
 
 ### 如何升级？
 
-0.2.1 / 0.2.2 的一键更新存在 `app.asar` 解压错误，可能显示 `chmod ENOENT`。请关闭启动器（驻留后台时从托盘完全退出）和 Aegisub，手动解压 0.2.3 完整包覆盖程序文件一次，保留 `versions/`、`cache/`、`state.json` 与 `launcher-paths.json`。0.2.3 已修复该问题，后续可正常使用一键更新。解压失败发生在旧程序替换之前。
+0.2.1 / 0.2.2 的一键更新存在 `app.asar` 解压错误，可能显示 `chmod ENOENT`。请关闭启动器（驻留后台时从托盘完全退出）和 Aegisub，手动解压 0.2.3 或更新版本的完整包覆盖程序文件一次，保留 `versions/`、`cache/`、`state.json` 与 `launcher-paths.json`。0.2.3 已修复该问题，后续可正常使用一键更新。解压失败发生在旧程序替换之前。
 
 从 0.2.1 开始，可在“设置 → 检查更新”后点击“一键更新”。更新使用官方稳定版 ZIP，验证 SHA-256 和文件清单，退出后只替换启动器程序并自动重启，保留实例、配置、插件与数据目录设置。替换失败自动恢复旧程序，旧程序备份和结果记录在 `cache/launcher-updates/`。请先关闭正在运行的 Aegisub。仅支持 Windows x64 目录版；开发模式与自解压单文件版请手动升级。
 
@@ -87,6 +87,8 @@ npm.cmd run package:zip
 GitHub Actions 在推送主分支或提交 PR 时运行测试、构建与打包验证。发布时更新 `package.json`、`package-lock.json` 和 CHANGELOG，提交后推送对应 `v版本号` 标签（例如 `v0.2.2`），工作流自动生成 ZIP 和校验文件，全部上传完成后公开发布。标签必须与包版本一致。无需手动上传下载包。
 
 单元测试覆盖版本识别、存储隔离、插件源、DC 解析、依赖与同步回滚。`tests/` 另有打包 UI 和网络测试，建立独立测试目录；网络测试可能下载、启动测试用 Aegisub。
+
+打包后的界面检查用 `npm.cmd run test:smoke` 依次运行（需先 `build:dir`），通过的检查会自动删除自己在 `.test-data` 下建立的目录，失败的保留以便排查；`npm.cmd run clean:test-data` 可清理以往运行遗留的测试目录。
 
 ## 开源与来源
 

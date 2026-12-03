@@ -6,7 +6,7 @@ const AdmZip = require('adm-zip');
 // Electron's patched fs treats .asar paths as virtual directories. Update
 // archives contain a new physical app.asar, so extraction must bypass that layer.
 const archiveFs = process.versions.electron ? require('original-fs') : require('node:fs');
-const { safeEntry, download } = require('./core.cjs');
+const { safeEntry, download, extractEntries, fetchGitHubJSON } = require('./core.cjs');
 const REPO = 'xiaohaiji/PCLAeg';
 const RUNTIME = new Set(['Aegisub Launcher.exe','locales','resources','docs','README.md','LICENSE','THIRD_PARTY_NOTICES.md','CHANGELOG.md','LICENSE.electron.txt','LICENSES.chromium.html','chrome_100_percent.pak','chrome_200_percent.pak','d3dcompiler_47.dll','dxcompiler.dll','dxil.dll','ffmpeg.dll','icudtl.dat','resources.pak','snapshot_blob.bin','v8_context_snapshot.bin','vk_swiftshader_icd.json','vk_swiftshader.dll','vulkan-1.dll']);
 const hash = data => crypto.createHash('sha256').update(data).digest('hex');
@@ -44,25 +44,35 @@ async function stageArchive(file, stage, version) {
   if (manifest.version !== version || manifest.schema !== 1 || !Array.isArray(manifest.files)) throw new Error('更新包版本或文件清单无效');
   const files = entries.filter(e => !e.isDirectory && e !== manifestEntry);
   if (files.length !== manifest.files.length) throw new Error('更新包文件清单不完整');
-  const declared = new Set();
+  const declared = new Set(), expected = new Map();
   for (const record of manifest.files) {
     safeEntry(record.path);
     if (!RUNTIME.has(record.path.split('/')[0]) || record.path.includes('\\') || declared.has(record.path.toLowerCase())) throw new Error('更新清单路径无效');
     declared.add(record.path.toLowerCase());
     const entry = zip.getEntry(`AegisubLauncher/${record.path}`);
-    if (!entry || entry.isDirectory || !/^[a-f0-9]{64}$/i.test(record.sha256) || hash(entry.getData()) !== record.sha256.toLowerCase()) throw new Error('更新包文件校验失败');
+    if (!entry || entry.isDirectory || !/^[a-f0-9]{64}$/i.test(record.sha256)) throw new Error('更新包文件校验失败');
+    expected.set(entry, record.sha256.toLowerCase());
   }
   if (!declared.has('aegisub launcher.exe') || !declared.has('resources/app.asar')) throw new Error('更新包缺少启动器程序');
-  await fs.mkdir(stage, { recursive: true });
-  zip.extractAllTo(stage, false);
+  // Inflate each file once: verify its hash and write it in the same pass.
+  // Extract next to the stage and promote it only after every file verified,
+  // so a corrupt archive never leaves a partially populated stage behind.
+  const partial = `${stage}.${crypto.randomUUID()}.partial`;
+  try {
+    await extractEntries(entries, partial, { io: archiveFs.promises, onData: (entry, data) => {
+      if (expected.has(entry) && hash(data) !== expected.get(entry)) throw new Error('更新包文件校验失败');
+    } });
+    await archiveFs.promises.mkdir(path.dirname(stage), { recursive: true });
+    await archiveFs.promises.rename(partial, stage);
+  } finally { await archiveFs.promises.rm(partial, { recursive: true, force: true }); }
   return [...new Set(manifest.files.map(f => f.path.split('/')[0]))];
 }
 class Updater {
   constructor({ current, root, launcherDir, fetcher = fetch, progress = () => {} }) { Object.assign(this, { current, root, launcherDir, fetcher, progress }); this.latest = null; }
   async check() {
-    const r = await this.fetcher(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { 'User-Agent': `PCLAeg/${this.current}`, Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(20000) });
+    const r = await fetchGitHubJSON(this.fetcher, `https://api.github.com/repos/${REPO}/releases/latest`, this.cache ||= new Map(), { headers: { 'User-Agent': `PCLAeg/${this.current}` } });
     if (!r.ok) throw new Error(`检查更新失败：HTTP ${r.status}`);
-    this.latest = selectRelease(await r.json(), this.current); return this.latest;
+    this.latest = selectRelease(r.data, this.current); return this.latest;
   }
   async lastResult() {
     const folder = path.join(this.root, 'cache', 'launcher-updates');
@@ -93,8 +103,8 @@ class Updater {
         if (!expected) throw new Error('未找到更新包校验值');
       }
       const file = path.join(job, 'package.zip');
-      await download(release.url, file, p => this.progress({ label: `下载启动器 ${release.version}`, ...p }), 512 * 1024 ** 2, this.fetcher, signal);
-      if (hash(await fs.readFile(file)) !== expected) throw new Error('更新包 SHA-256 校验失败，已停止更新');
+      const { sha256 } = await download(release.url, file, p => this.progress({ label: `下载启动器 ${release.version}`, ...p }), 512 * 1024 ** 2, this.fetcher, signal);
+      if (sha256 !== expected) throw new Error('更新包 SHA-256 校验失败，已停止更新');
       const names = await stageArchive(file, path.join(job, 'stage'), release.version);
       if (signal?.aborted) throw new Error('更新已取消');
       const target = await fs.realpath(this.launcherDir);
@@ -107,7 +117,7 @@ class Updater {
       const planFile = path.join(job, 'plan.json'); await fs.writeFile(planFile, JSON.stringify(plan));
       const worker = path.join(job, 'apply-update.ps1'); await fs.copyFile(path.join(__dirname, 'apply-update.ps1'), worker);
       return { job, planFile, worker, version: release.version };
-    } catch (e) { await fs.rm(job, { recursive: true, force: true }); throw e; }
+    } catch (e) { await archiveFs.promises.rm(job, { recursive: true, force: true }); throw e; }
   }
 }
 module.exports = { Updater, selectRelease, stageArchive, RUNTIME, hash };

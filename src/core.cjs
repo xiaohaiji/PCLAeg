@@ -10,6 +10,9 @@ const packagedPlugins = process.resourcesPath && path.join(process.resourcesPath
 const BUNDLED_ROOT = packagedPlugins && require('node:fs').existsSync(path.join(packagedPlugins, 'catalog.json')) ? packagedPlugins : path.join(__dirname, 'assets', 'plugin-library');
 const BUNDLED_PLUGINS = require('./assets/plugin-library/catalog.json');
 const { loadSource, sourceUrl, scriptName } = require('./plugin-sources.cjs');
+const { readPeFileVersion } = require('./pe-version.cjs');
+const { version: LAUNCHER_VERSION } = require('../package.json');
+const USER_AGENT = `PCLAeg/${LAUNCHER_VERSION}`;
 
 const SOURCES = {
   official: { name: '官方版本', repo: 'TypesettingTools/Aegisub' },
@@ -62,27 +65,42 @@ function folderName(name) {
   const clean = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').trim().slice(0, 80);
   return !clean || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(clean) ? 'Aegisub' : clean;
 }
+// Version lookups are cached by path, size and modification time: scanning
+// the same folders again, or re-validating a chosen program, costs a stat.
+const versionCache = new Map();
 async function executableVersion(file) {
   if (process.platform !== 'win32') return null;
+  const stat = await fs.stat(file);
+  const key = `${path.resolve(file).toLowerCase()}|${stat.size}|${stat.mtimeMs}`;
+  if (!versionCache.has(key)) {
+    if (versionCache.size > 512) versionCache.clear();
+    versionCache.set(key, readExecutableVersion(file).catch(error => { versionCache.delete(key); throw error; }));
+  }
+  return versionCache.get(key);
+}
+async function readExecutableVersion(file) {
   const handle = await fs.open(file, 'r');
   try {
     const signature = Buffer.alloc(2); await handle.read(signature, 0, 2, 0);
     if (signature.toString() !== 'MZ') return null;
   } finally { await handle.close(); }
+  // Parse the version resource directly; spawning PowerShell takes about a
+  // second per file and is only kept as a fallback for unusual images.
+  try { return await readPeFileVersion(file); } catch {}
   try {
     const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Diagnostics.FileVersionInfo]::GetVersionInfo($env:PCLAEG_EXE_PATH).FileVersion'], { env: { ...process.env, PCLAEG_EXE_PATH: file }, windowsHide: true, timeout: 10000 });
     return stdout.trim() || null;
   } catch { return null; }
 }
 async function findExecutables(dir, depth = 0, maxDepth = 5) {
-  const result = [];
-  for (const ent of await fs.readdir(dir, { withFileTypes: true })) {
+  const result = [], entries = await fs.readdir(dir, { withFileTypes: true });
+  for (const ent of entries) {
     if (ent.isFile() && /^aegisub(?:\d+)?\.exe$/i.test(ent.name)) {
       const file = path.join(dir, ent.name);
       result.push({ path: file, version: await executableVersion(file) });
     }
   }
-  if (depth < maxDepth) for (const ent of await fs.readdir(dir, { withFileTypes: true })) {
+  if (depth < maxDepth) for (const ent of entries) {
     if (ent.isDirectory()) result.push(...await findExecutables(path.join(dir, ent.name), depth + 1, maxDepth));
   }
   return result;
@@ -104,17 +122,34 @@ async function validateExecutable(root, file, sameDirectory = false) {
   if (sameDirectory && path.relative(realRoot, path.dirname(realFile))) throw new Error('请选择当前主程序所在目录内的 EXE 文件');
   return { path: resolved, version: await executableVersion(resolved) };
 }
-async function extractZip(zipFile, dest) {
-  const zip = new AdmZip(zipFile);
+// Writes archive entries one by one and counts the bytes actually inflated,
+// so an archive cannot get past the size limit by understating entry sizes.
+async function extractEntries(entries, dest, { io = fs, limit = 2 * 1024 ** 3, onData } = {}) {
   let total = 0;
-  for (const entry of zip.getEntries()) {
+  for (const entry of entries) {
+    const target = inside(dest, path.join(dest, entry.entryName));
+    if (entry.isDirectory) { await io.mkdir(target, { recursive: true }); continue; }
+    const data = entry.getData();
+    if (!data || data.length !== entry.header.size) throw new Error('压缩包内容与声明的大小不一致');
+    if ((total += data.length) > limit) throw new Error(`压缩包解压后超过 ${Math.round(limit / 1024 ** 3)} GB`);
+    if (onData) onData(entry, data);
+    await io.mkdir(path.dirname(target), { recursive: true });
+    try { await io.writeFile(target, data, { flag: 'wx' }); }
+    catch (error) { if (error.code === 'EEXIST') continue; throw error; }
+    try { await io.utimes(target, entry.header.time, entry.header.time); } catch {}
+  }
+}
+async function extractZip(zipFile, dest) {
+  const zip = new AdmZip(zipFile), entries = zip.getEntries();
+  let total = 0;
+  for (const entry of entries) {
     safeEntry(entry.entryName);
     inside(dest, path.join(dest, entry.entryName));
     if (((entry.header.attr >>> 16) & 0xf000) === 0xa000) throw new Error('不支持包含符号链接的压缩包');
     total += entry.header.size;
     if (total > 2 * 1024 ** 3) throw new Error('压缩包解压后超过 2 GB');
   }
-  zip.extractAllTo(dest, false);
+  await extractEntries(entries, dest);
 }
 async function extractVersionZip(zipFile, dest, depth = 0) {
   const zip = new AdmZip(zipFile);
@@ -131,17 +166,17 @@ async function download(url, dest, progress = () => {}, limit = 1024 ** 3, fetch
   const u = new URL(url);
   if (u.protocol !== 'https:') throw new Error('下载链接必须使用 HTTPS');
   const handle = await fs.open(dest, 'wx');
-  let count = 0;
+  let count = 0, digest = crypto.createHash('sha256');
   try {
     let failures = 0;
     for (let request = 0; request < 512; request++) {
       try {
         if (signal?.aborted) throw new Error('下载已取消');
-        const headers = { 'User-Agent': 'PCLAeg/0.1', 'Accept-Encoding': 'identity' };
+        const headers = { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity' };
         headers.Range = `bytes=${count}-${count + 4 * 1024 ** 2 - 1}`;
         const response = await fetcher(url, { headers, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(180000)]) : AbortSignal.timeout(180000) });
         if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}${response.status === 403 ? '（可能达到 GitHub 访问限额）' : ''}`);
-        if (count && response.status !== 206) { count = 0; await handle.truncate(0); }
+        if (count && response.status !== 206) { count = 0; digest = crypto.createHash('sha256'); await handle.truncate(0); }
         if (response.status === 206 && !response.headers.get('content-range')?.startsWith(`bytes ${count}-`)) throw new Error('服务器返回的续传范围无效');
         const partLength = response.headers.get('content-encoding') ? 0 : Number(response.headers.get('content-length'));
         const expectedEnd = partLength ? count + partLength : 0;
@@ -154,12 +189,13 @@ async function download(url, dest, progress = () => {}, limit = 1024 ** 3, fetch
           let written = 0;
           while (written < chunk.length) {
             const result = await handle.write(chunk, written, chunk.length - written, count);
+            digest.update(chunk.subarray(written, written + result.bytesWritten));
             written += result.bytesWritten; count += result.bytesWritten;
           }
           progress({ received: count, total: length || null, percent: length ? Math.round(count / length * 100) : null });
         }
         if (expectedEnd && count !== expectedEnd) throw new Error('下载不完整');
-        if (response.status !== 206 || count === length) return;
+        if (response.status !== 206 || count === length) return { size: count, sha256: digest.digest('hex') };
         failures = 0;
       } catch (e) {
         if (signal?.aborted) throw new Error('下载已取消');
@@ -171,6 +207,40 @@ async function download(url, dest, progress = () => {}, limit = 1024 ** 3, fetch
   } finally { await handle.close(); }
 }
 
+// GitHub API reads use ETags: a 304 answer reuses the cached body and does
+// not count toward the 60 requests/hour unauthenticated limit.
+async function fetchGitHubJSON(fetcher, url, cache, options = {}) {
+  const cached = cache?.get(url);
+  const headers = { 'User-Agent': USER_AGENT, Accept: 'application/vnd.github+json', ...options.headers, ...(cached?.etag ? { 'If-None-Match': cached.etag } : {}) };
+  const response = await fetcher(url, { ...options, headers, signal: options.signal || AbortSignal.timeout(20000) });
+  if (response.status === 304 && cached) return { ok: true, data: structuredClone(cached.data) };
+  if (!response.ok) return { ok: false, status: response.status };
+  const data = await response.json(), etag = response.headers?.get?.('etag');
+  if (cache && etag) { if (cache.size > 32) cache.clear(); cache.set(url, { etag, data: structuredClone(data) }); }
+  return { ok: true, data };
+}
+
+// Copies modules from a source include tree into root/automation/include,
+// skipping any module the target already has in either include folder.
+// With alternates, foo.lua and foo.moon count as the same module.
+async function copyMissingModules(from, root, created, { filter = () => true, alternates = false } = {}, relative = '') {
+  if (!await exists(from)) return;
+  for (const ent of await fs.readdir(from, { withFileTypes: true })) {
+    const input = path.join(from, ent.name), rel = path.join(relative, ent.name);
+    if (ent.isDirectory()) { await copyMissingModules(input, root, created, { filter, alternates }, rel); continue; }
+    if (!ent.isFile() || !filter(rel)) continue;
+    const dest = inside(root, path.join(root, 'automation', 'include', rel));
+    const managed = inside(root, path.join(root, 'automation', 'launcher', 'include', rel));
+    if (await exists(managed) || await exists(dest)) continue;
+    if (alternates && /\.(lua|moon)$/i.test(rel)) {
+      const alternate = rel.replace(/\.(lua|moon)$/i, /\.lua$/i.test(rel) ? '.moon' : '.lua');
+      if (await exists(path.join(root, 'automation/include', alternate)) || await exists(path.join(root, 'automation/launcher/include', alternate))) continue;
+    }
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    await fs.copyFile(input, dest, require('node:fs').constants.COPYFILE_EXCL);
+    created.push(dest);
+  }
+}
 class Manager {
   constructor(root, progress = () => {}, fetcher = fetch) { this.root = path.resolve(root); this.progress = progress; this.fetcher = fetcher; this.running = new Map(); this.busy = false; }
   async init() {
@@ -191,6 +261,7 @@ class Manager {
       migrated = true;
     }
     if (migrated) await this.save();
+    await fs.rm(path.join(this.root, 'trash'), { recursive: true, force: true }).catch(() => {});
     await this.scanPlugins();
     return this.snapshot();
   }
@@ -232,7 +303,8 @@ class Manager {
         const file = path.join(dir, ent.name);
         if (ent.isDirectory() && recursive) { await inspect(file, kind, recursive); continue; }
         if (!ent.isFile() || !/\.(lua|moon)$/i.test(ent.name)) continue;
-        if ((await fs.stat(file)).size > 10 * 1024 ** 2) continue;
+        const stat = await fs.stat(file, { bigint: true });
+        if (stat.size > 10n * 1024n ** 2n) continue;
         const key = path.resolve(file).toLowerCase();
         let p = indexed.get(key);
         if (!p) {
@@ -240,22 +312,52 @@ class Manager {
           p = { id, file: ent.name, kind, enabled: true, imported: true, relativePath: path.relative(root, file), disabledPath: path.join('automation', 'launcher', 'disabled', `${id}-${ent.name}`), installed: null, url: null, catalogId: CATALOG.find(c => c.file.toLowerCase() === ent.name.toLowerCase())?.id || null };
           records.push(p); indexed.set(key, p);
         }
-        const body = await fs.readFile(file, 'utf8');
-        const field = name => body.match(new RegExp(`(?:^|\\n)\\s*(?:export\\s+)?${name}\\s*=\\s*["']([^"'\\r\\n]+)`))?.[1];
-        p.name = field('script_name') || p.name || ent.name;
-        p.version = field('script_version') || p.version || '未声明';
-        p.author = field('script_author') || p.author || '';
-        p.description = field('script_description') || p.description || '';
-        p.namespace = field('script_namespace') || p.namespace;
+        const fields = await this.scriptFields(file, key, stat);
+        p.name = fields.script_name || p.name || ent.name;
+        p.version = fields.script_version || p.version || '未声明';
+        p.author = fields.script_author || p.author || '';
+        p.description = fields.script_description || p.description || '';
+        p.namespace = fields.script_namespace || p.namespace;
       }
     };
     for (const [dir, kind, recursive] of [['automation/autoload', 'autoload', false], ['automation/launcher/autoload', 'autoload', false], ['automation/include', 'include', true], ['automation/launcher/include', 'include', true]]) await inspect(path.join(root, dir), kind, recursive);
     v.plugins = records;
     return previous !== JSON.stringify(records);
   }
+  // Script metadata is cached by path, size and nanosecond mtime in
+  // cache/plugin-scan.json, so rescans and startups only read changed files.
+  async scriptFields(file, key, stat) {
+    if (!this.scanCache) {
+      this.scanCache = new Map();
+      try { for (const [k, v] of Object.entries(JSON.parse(await fs.readFile(path.join(this.root, 'cache', 'plugin-scan.json'), 'utf8')).files || {})) this.scanCache.set(k, v); } catch {}
+    }
+    const stamp = `${stat.size}:${stat.mtimeNs}`, cached = this.scanCache.get(key);
+    this.scanSeen?.add(key);
+    if (cached?.stamp === stamp) return cached.fields;
+    const body = await fs.readFile(file, 'utf8'), fields = {};
+    for (const name of ['script_name', 'script_version', 'script_author', 'script_description', 'script_namespace']) {
+      const value = body.match(new RegExp(`(?:^|\\n)\\s*(?:export\\s+)?${name}\\s*=\\s*["']([^"'\\r\\n]+)`))?.[1];
+      if (value !== undefined) fields[name] = value;
+    }
+    this.scanCache.set(key, { stamp, fields }); this.scanCacheDirty = true;
+    return fields;
+  }
+  async saveScanCache() {
+    if (!this.scanCacheDirty || !this.scanCache) return;
+    this.scanCacheDirty = false;
+    try { await writeJSON(path.join(this.root, 'cache', 'plugin-scan.json'), { schema: 1, files: Object.fromEntries(this.scanCache) }); }
+    catch { this.scanCacheDirty = true; }
+  }
   async scanPlugins(id) {
     let changed = false;
-    for (const v of id ? [this.instance(id)] : this.state.instances) if (await this.scanInstance(v)) changed = true;
+    // A full scan also drops cache entries for files that no longer exist.
+    if (!id) this.scanSeen = new Set();
+    try { for (const v of id ? [this.instance(id)] : this.state.instances) if (await this.scanInstance(v)) changed = true; }
+    finally {
+      if (this.scanSeen && this.scanCache) for (const key of this.scanCache.keys()) if (!this.scanSeen.has(key)) { this.scanCache.delete(key); this.scanCacheDirty = true; }
+      this.scanSeen = null;
+    }
+    await this.saveScanCache();
     if (changed) await this.save();
     return this.snapshot();
   }
@@ -329,9 +431,9 @@ class Manager {
   }
   async releases(source) {
     const info = this.sources()[source]; if (!info) throw new Error('未知发布源');
-    const r = await this.fetcher(`https://api.github.com/repos/${info.repo}/releases?per_page=30`, { headers: { 'User-Agent': 'PCLAeg/0.1', Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(20000) });
+    const r = await fetchGitHubJSON(this.fetcher, `https://api.github.com/repos/${info.repo}/releases?per_page=30`, this.releaseCache ||= new Map());
     if (!r.ok) throw new Error(`无法获取版本：HTTP ${r.status}，请检查网络或稍后重试`);
-    return (await r.json()).filter(v => !v.draft).map(v => ({ tag: v.tag_name, name: v.name || v.tag_name, prerelease: v.prerelease, date: v.published_at, url: v.html_url, assets: v.assets.filter(a => /\.zip$/i.test(a.name) && /portable|windows|win64|x64|x86_64/i.test(a.name) && !/arm64|win32|x86(?!_64)|macos|darwin|linux|ubuntu|installer|setup|source/i.test(a.name)).map(a => ({ name: a.name, url: a.browser_download_url, size: a.size, digest: a.digest })) })).filter(v => v.assets.length);
+    return r.data.filter(v => !v.draft).map(v => ({ tag: v.tag_name, name: v.name || v.tag_name, prerelease: v.prerelease, date: v.published_at, url: v.html_url, assets: v.assets.filter(a => /\.zip$/i.test(a.name) && /portable|windows|win64|x64|x86_64/i.test(a.name) && !/arm64|win32|x86(?!_64)|macos|darwin|linux|ubuntu|installer|setup|source/i.test(a.name)).map(a => ({ name: a.name, url: a.browser_download_url, size: a.size, digest: a.digest })) })).filter(v => v.assets.length);
   }
   async installRelease(source, tag, assetName, name) {
     const releases = await this.releases(source);
@@ -341,11 +443,8 @@ class Manager {
       const temp = path.join(this.root, 'cache', 'downloads', crypto.randomUUID() + '.zip');
       try {
       this.progress({ label: `下载 ${tag}`, percent: 0 });
-      await download(asset.url, temp, p => this.progress({ label: p.retry ? `连接中断，正在续传 ${tag}（${p.retry}/3）` : `下载 ${tag}`, ...p }), 1024 ** 3, this.fetcher, this.abort?.signal);
-      if (asset.digest?.startsWith('sha256:')) {
-        const hash = crypto.createHash('sha256').update(await fs.readFile(temp)).digest('hex');
-        if (hash !== asset.digest.slice(7)) throw new Error('下载文件校验失败');
-      }
+      const { sha256 } = await download(asset.url, temp, p => this.progress({ label: p.retry ? `连接中断，正在续传 ${tag}（${p.retry}/3）` : `下载 ${tag}`, ...p }), 1024 ** 3, this.fetcher, this.abort?.signal);
+      if (asset.digest?.startsWith('sha256:') && sha256 !== asset.digest.slice(7).toLowerCase()) throw new Error('下载文件校验失败');
       this.progress({ label: '正在解压并配置独立环境…', percent: null });
       await extractVersionZip(temp, dest); await fs.unlink(temp);
       } finally { await fs.rm(temp, { force: true }); }
@@ -383,13 +482,28 @@ class Manager {
   }
   async remove(id) {
     this.ensureStopped(id); const v = this.instance(id);
-    const target = this.dir(v);
-    await fs.rm(target, { recursive: true, force: true });
-    const backupsRoot = path.join(this.root, 'cache', 'plugin-dependency-backups');
-    await fs.rm(inside(backupsRoot, path.join(backupsRoot, v.id)), { recursive: true, force: true });
+    const target = this.dir(v), backupsRoot = path.join(this.root, 'cache', 'plugin-dependency-backups');
+    const backups = inside(backupsRoot, path.join(backupsRoot, v.id));
+    // Move the folder aside first: the rename either succeeds as a whole or
+    // leaves the version untouched (for example when a file is still in use),
+    // so a failed delete never leaves a listed version with missing files.
+    const trash = inside(this.root, path.join(this.root, 'trash', `${v.id}-${crypto.randomUUID()}`));
+    let moved = false;
+    if (await exists(target)) {
+      await fs.mkdir(path.dirname(trash), { recursive: true });
+      try { await fs.rename(target, trash); moved = true; }
+      catch (error) { if (['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw new Error('版本目录中的文件正被其他程序使用，请关闭相关程序后再删除'); throw error; }
+    }
+    const previous = { instances: this.state.instances, selected: this.state.selected };
     this.state.instances = this.state.instances.filter(v => v.id !== id);
     if (this.state.selected === id) this.state.selected = this.state.instances[0]?.id || null;
-    await this.save(); return this.snapshot();
+    try { await this.save(); }
+    catch (error) { Object.assign(this.state, previous); if (moved) await fs.rename(trash, target); throw error; }
+    // Leftovers that cannot be deleted now are retried at the next start.
+    await fs.rm(trash, { recursive: true, force: true }).catch(() => {});
+    await fs.rmdir(path.dirname(trash)).catch(() => {});
+    await fs.rm(backups, { recursive: true, force: true }).catch(() => {});
+    return this.snapshot();
   }
   async launch(id, files = []) {
     const v = this.instance(id);
@@ -569,20 +683,8 @@ class Manager {
         if (await exists(dest) && !(old?.packageFiles || []).includes(path.relative(root, dest))) throw new Error(`已有同名文件：${file.relative}`);
       }
       // Supply DependencyControl and its native/runtime dependencies without overwriting existing modules.
-      const copyMissing = async (from, relative = '') => {
-        for (const ent of await fs.readdir(from, { withFileTypes: true })) {
-          const input = path.join(from, ent.name), rel = path.join(relative, ent.name);
-          if (ent.isDirectory()) { await copyMissing(input, rel); continue; }
-          if (!ent.isFile()) continue;
-          if (!/^(l0[\\/]DependencyControl(?:[\\/.]|$)|l0[\\/]dkjson(?:[\\/.]|$)|lfs\.lua$)/i.test(rel)) continue;
-          const dest = inside(root, path.join(root, 'automation', 'include', rel));
-          const managed = inside(root, path.join(root, 'automation', 'launcher', 'include', rel));
-          if (await exists(dest) || await exists(managed)) continue;
-          if (/\.(lua|moon)$/i.test(rel)) { const alternate = rel.replace(/\.(lua|moon)$/i, /\.lua$/i.test(rel) ? '.moon' : '.lua'); if (await exists(path.join(root, 'automation/include', alternate)) || await exists(path.join(root, 'automation/launcher/include', alternate))) continue; }
-          await fs.mkdir(path.dirname(dest), { recursive: true }); await fs.copyFile(input, dest); created.push(dest);
-        }
-      };
-      for (const rel of ['automation/include', 'automation/launcher/include']) if (await exists(path.join(BUNDLED_ROOT, rel))) await copyMissing(path.join(BUNDLED_ROOT, rel));
+      const runtime = rel => /^(l0[\\/]DependencyControl(?:[\\/.]|$)|l0[\\/]dkjson(?:[\\/.]|$)|lfs\.lua$)/i.test(rel);
+      for (const rel of ['automation/include', 'automation/launcher/include']) await copyMissingModules(path.join(BUNDLED_ROOT, rel), root, created, { filter: runtime, alternates: true });
       const packageFiles = [];
       for (const [index, file] of entry.files.entries()) {
         const dest = inside(root, path.join(root, 'automation', 'autoload', file.relative));
@@ -623,23 +725,9 @@ class Manager {
     const sourceRoot = entry.bundled ? BUNDLED_ROOT : path.dirname(this.appDir(source)), targetRoot = path.dirname(this.appDir(target));
     const created = [], oldRecords = structuredClone(target.plugins);
     try {
-      const copyMissing = async (from, relative = '') => {
-        if (!await exists(from)) return;
-        for (const ent of await fs.readdir(from, { withFileTypes: true })) {
-          const input = path.join(from, ent.name), rel = path.join(relative, ent.name);
-          if (ent.isDirectory()) { await copyMissing(input, rel); continue; }
-          if (!ent.isFile()) continue;
-          const managed = inside(targetRoot, path.join(targetRoot, 'automation', 'launcher', 'include', rel));
-          const bundled = inside(targetRoot, path.join(targetRoot, 'automation', 'include', rel));
-          if (await exists(managed) || await exists(bundled)) continue;
-          await fs.mkdir(path.dirname(bundled), { recursive: true });
-          await fs.copyFile(input, bundled, require('node:fs').constants.COPYFILE_EXCL);
-          created.push(bundled);
-        }
-      };
       this.progress({ label: `安装 ${p.name}，补齐缺少的依赖…`, percent: null });
-      await copyMissing(path.join(sourceRoot, 'automation', 'include'));
-      await copyMissing(path.join(sourceRoot, 'automation', 'launcher', 'include'));
+      await copyMissingModules(path.join(sourceRoot, 'automation', 'include'), targetRoot, created);
+      await copyMissingModules(path.join(sourceRoot, 'automation', 'launcher', 'include'), targetRoot, created);
       const plugin = { id: crypto.randomUUID(), name: p.name, file: p.file, kind: 'autoload', enabled: true, version: p.version, author: p.author, description: p.description, catalogId: entry.id, installed: new Date().toISOString(), url: null, copiedFrom: source?.name || '内置插件库', dependencyLayout: 'standard' };
       const dest = this.pluginPath(target, plugin);
       const sourceFile = entry.bundled ? inside(BUNDLED_ROOT, path.join(BUNDLED_ROOT, 'automation', 'autoload', p.file)) : this.pluginPath(source, p);
@@ -729,4 +817,4 @@ require('./profiles.cjs').extend(Manager, { inside, exists, writeJSON });
 require('./dependencies.cjs').extend(Manager, { inside, exists, writeJSON, download, BUNDLED_ROOT });
 require('./platform.cjs').extend(Manager, { inside, exists, writeJSON, executableVersion });
 require('./favorites.cjs').extend(Manager);
-module.exports = { Manager, CATALOG, SOURCES, inside, safeEntry, extractZip, download, findExecutables, executableVersion };
+module.exports = { Manager, CATALOG, SOURCES, USER_AGENT, inside, safeEntry, extractZip, extractEntries, download, fetchGitHubJSON, findExecutables, executableVersion };
